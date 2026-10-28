@@ -745,6 +745,14 @@ struct PopoverRootView: View {
                 HStack(spacing: 6) {
                     Text("NEXT").font(.system(size: 10, weight: .semibold)).tracking(0.5).foregroundStyle(.secondary)
                     Text(relativeStart(next)).font(.system(size: 11, weight: .semibold, design: .monospaced)).foregroundStyle(accent)
+                    if let muted = ruleMutedChannels(for: next) {
+                        HStack(spacing: 3) {
+                            Image(systemName: "bell.slash.fill").font(.system(size: 9))
+                            Text(muted).font(.system(size: 10, weight: .medium))
+                        }
+                        .foregroundStyle(.secondary)
+                        .help(ruleMutedHelp(for: next))
+                    }
                     Spacer()
                     Text(next.formattedStartTime).font(.system(size: 11, weight: .medium, design: .monospaced)).foregroundStyle(accent)
                 }
@@ -754,6 +762,35 @@ struct PopoverRootView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(accent.opacity(0.07))
         }
+    }
+
+
+    /// Which alert channels a notification rule switches off for this meeting, phrased
+    /// for the NEXT band, or nil when no rule matches.
+    ///
+    /// A rule is **persistent, invisible configuration**: a blank title pattern with
+    /// condition `anyMeeting` governs the entire calendar, and until now nothing in the
+    /// app said so. One such rule silenced every overlay for three weeks and only the
+    /// diagnostic log could explain it ("— rule: <name>"). The band is where you already
+    /// look to see what is next, so it is where the fact belongs.
+    ///
+    /// Deliberately **subordinate to the countdown** — secondary colour, lighter weight,
+    /// smaller size — because the band's first job is still to say when the meeting
+    /// starts. Config must not out-shout urgency.
+    private func ruleMutedChannels(for meeting: MeetingEvent) -> String? {
+        guard let mask = smartConfig.channelMask(for: meeting) else { return nil }
+        var off: [String] = []
+        if !mask.overlay { off.append("overlay") }
+        if !mask.notify  { off.append("alert") }
+        if !mask.voice   { off.append("voice") }
+        guard !off.isEmpty else { return nil }
+        return off.count == 3 ? "all reminders off" : off.joined(separator: " + ") + " off"
+    }
+
+    /// Names the rule doing it, so the tooltip is actionable rather than just alarming.
+    private func ruleMutedHelp(for meeting: MeetingEvent) -> String {
+        let name = smartConfig.matchingRuleName(for: meeting) ?? "A notification rule"
+        return "\"\(name)\" is switching this off for this meeting. Change it in Settings \u{2192} Smart \u{2192} Notification Rules."
     }
 
     private func relativeStart(_ meeting: MeetingEvent) -> String {
