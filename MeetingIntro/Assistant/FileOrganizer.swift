@@ -22,10 +22,21 @@ final class FileOrganizer: ObservableObject {
     /// Resolve a job's security-scoped source folder (starts access — caller stops it).
     func resolveSource(_ job: OrganizeJob) -> URL? {
         guard let data = job.sourceBookmark else { return nil }
+        return resolveScoped(data)
+    }
+
+    /// Resolve any security-scoped folder bookmark and start access — caller stops it.
+    func resolveScoped(_ data: Data) -> URL? {
         var stale = false
         guard let url = try? URL(resolvingBookmarkData: data, options: [.withSecurityScope], relativeTo: nil, bookmarkDataIsStale: &stale) else { return nil }
         _ = url.startAccessingSecurityScopedResource()
         return url
+    }
+
+    /// Path of a bookmarked folder, without starting access.
+    private func resolvePath(_ data: Data) -> URL? {
+        var stale = false
+        return try? URL(resolvingBookmarkData: data, options: [.withSecurityScope, .withoutUI], relativeTo: nil, bookmarkDataIsStale: &stale)
     }
 
     // MARK: - Plan
@@ -67,6 +78,10 @@ final class FileOrganizer: ObservableObject {
                 all.append(FileProposal(originalURL: url, proposedFolder: folder, proposedName: url.lastPathComponent,
                                         observedReason: reason, renameReason: "", ruleName: rule.name))
                 if !folder.isEmpty { knownFolders.insert(folder) }
+            case .destination(let path, let bookmark):
+                all.append(FileProposal(originalURL: url, proposedFolder: path.replacingOccurrences(of: NSHomeDirectory(), with: "~"),
+                                        proposedName: url.lastPathComponent, observedReason: reason, renameReason: "",
+                                        ruleName: rule.name, destinationBookmark: bookmark))
             }
         }
 
@@ -284,13 +299,17 @@ final class FileOrganizer: ObservableObject {
         guard job.marginManaged != true || marginRoots?.isGranted(dir) == true else { lastError = "Margin folder grant was revoked."; return nil }
         if job.marginManaged == true {
             guard proposals.filter(\.include).allSatisfy({ p in
-                let target = dir.appendingPathComponent(sanitizeComponent(p.proposedFolder), isDirectory: true)
+                let target = p.destinationBookmark.flatMap(resolvePath) ?? dir.appendingPathComponent(sanitizeComponent(p.proposedFolder), isDirectory: true)
                 return marginRoots?.isGranted(p.originalURL) == true && (p.action == .trash || marginRoots?.isGranted(target) == true)
             }) else { lastError = "A source or destination is outside Margin's grants."; return nil }
         }
         var moves: [FileMove] = []
         var trashed: [FileMove] = []
         var createdFolders: [String] = []
+        // Chosen destinations (a NAS share, another drive) are opened once per run.
+        var destinations: [Data: URL] = [:]
+        defer { destinations.values.forEach { $0.stopAccessingSecurityScopedResource() } }
+        var usedBookmarks: [Data] = []
         for p in proposals where p.include {
             if p.action == .trash {
                 var resultURL: NSURL?
@@ -304,8 +323,17 @@ final class FileOrganizer: ObservableObject {
                 continue
             }
             let folderName = sanitizeComponent(p.proposedFolder)
-            let targetDir = folderName.isEmpty ? dir : dir.appendingPathComponent(folderName, isDirectory: true)
-            if !folderName.isEmpty, !FileManager.default.fileExists(atPath: targetDir.path) {
+            var targetDir = folderName.isEmpty ? dir : dir.appendingPathComponent(folderName, isDirectory: true)
+            if let bm = p.destinationBookmark {
+                if destinations[bm] == nil, let url = resolveScoped(bm) { destinations[bm] = url }
+                guard let url = destinations[bm], FileManager.default.fileExists(atPath: url.path) else {
+                    lastError = "Can't reach \(p.proposedFolder) — is the drive connected? Edit the rule to choose it again."
+                    diagnosticLog?.warn(.assistant, "Destination unavailable for \(p.originalURL.lastPathComponent): \(p.proposedFolder)")
+                    continue
+                }
+                targetDir = url
+                if !usedBookmarks.contains(bm) { usedBookmarks.append(bm) }
+            } else if !folderName.isEmpty, !FileManager.default.fileExists(atPath: targetDir.path) {
                 try? FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
                 createdFolders.append(targetDir.path)
             }
@@ -315,7 +343,7 @@ final class FileOrganizer: ObservableObject {
             do {
                 try FileManager.default.moveItem(at: p.originalURL, to: dest)
                 moves.append(FileMove(from: p.originalURL.path, to: dest.path))
-                diagnosticLog?.info(.assistant, "Moved \(p.originalURL.lastPathComponent) → \(folderName)/\(dest.lastPathComponent)")
+                diagnosticLog?.info(.assistant, "Moved \(p.originalURL.lastPathComponent) → \(p.destinationBookmark == nil ? folderName : targetDir.path)/\(dest.lastPathComponent)")
             } catch {
                 diagnosticLog?.warn(.assistant, "Move failed for \(p.originalURL.lastPathComponent): \(error.localizedDescription)")
             }
@@ -329,7 +357,8 @@ final class FileOrganizer: ObservableObject {
         let batch = UndoBatch(jobName: job.name.isEmpty ? "Folder" : job.name, timestamp: Date(),
                               moves: moves, createdFolders: createdFolders,
                               trashed: trashed.isEmpty ? nil : trashed,
-                              removedFolders: removedFolders.isEmpty ? nil : removedFolders, marginManaged: job.marginManaged)
+                              removedFolders: removedFolders.isEmpty ? nil : removedFolders, marginManaged: job.marginManaged,
+                              destinationBookmarks: usedBookmarks.isEmpty ? nil : usedBookmarks)
         config?.recordUndo(batch)
         return batch
     }
@@ -339,6 +368,8 @@ final class FileOrganizer: ObservableObject {
             let paths = batch.moves.flatMap { [$0.from, $0.to] } + (batch.trashed ?? []).map(\.from) + batch.createdFolders
             guard paths.allSatisfy({ marginRoots?.isGranted(URL(fileURLWithPath: $0)) == true }) else { lastError = "Restore the Margin folder grant before undoing this job."; return }
         }
+        let scoped = (batch.destinationBookmarks ?? []).compactMap(resolveScoped)
+        defer { scoped.forEach { $0.stopAccessingSecurityScopedResource() } }
         // Recreate folders a Re-organize removed, so files can move back into them.
         for f in batch.removedFolders ?? [] {
             try? FileManager.default.createDirectory(at: URL(fileURLWithPath: f), withIntermediateDirectories: true)

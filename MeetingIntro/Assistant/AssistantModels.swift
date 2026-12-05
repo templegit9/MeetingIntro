@@ -65,6 +65,9 @@ struct FileProposal: Identifiable {
     var action: ProposalAction = .move
     /// Name of the rule that produced this proposal, if any (vs. the model).
     var ruleName: String? = nil
+    /// A folder the user chose (anywhere — e.g. a NAS share) instead of a subfolder of
+    /// the organized folder. `proposedFolder` then holds its display path.
+    var destinationBookmark: Data? = nil
 
     var willRename: Bool { proposedName != originalURL.lastPathComponent }
 }
@@ -89,6 +92,8 @@ struct UndoBatch: Codable, Identifiable, Equatable {
     /// Empty folders removed during a Re-organize (recreated on undo).
     var removedFolders: [String]? = nil
     var marginManaged: Bool? = nil
+    /// Security-scoped bookmarks of chosen destination folders, so undo can reach them.
+    var destinationBookmarks: [Data]? = nil
 
     var totalActions: Int { moves.count + (trashed?.count ?? 0) }
 }
@@ -101,11 +106,20 @@ struct RuleMatch: Codable, Equatable {
     enum Kind: String, Codable, CaseIterable { case ext, nameContains, regex, ai }
     var kind: Kind = .ext
     var pattern: String = ""
+
+    /// Extension patterns split on commas, semicolons or spaces, leading dots dropped —
+    /// "mkv, .mp4 avi" → ["mkv", "mp4", "avi"].
+    var extensions: [String] {
+        pattern.components(separatedBy: CharacterSet(charactersIn: ",; ").union(.whitespacesAndNewlines))
+            .map { $0.hasPrefix(".") ? String($0.dropFirst()) : $0 }
+            .filter { !$0.isEmpty }
+    }
 }
 
 /// What a matching rule does with the file.
 enum RuleAction: Codable, Equatable {
     case folder(String)   // file into this subfolder
+    case destination(path: String, bookmark: Data)   // file into a chosen folder anywhere
     case skip             // leave untouched (excluded from the run)
     case trash            // move to the macOS Trash
 }
@@ -127,7 +141,7 @@ struct OrganizeRule: Codable, Identifiable, Equatable {
         guard !pat.isEmpty else { return false }
         switch match.kind {
         case .ext:
-            return preview.ext.caseInsensitiveCompare(pat.hasPrefix(".") ? String(pat.dropFirst()) : pat) == .orderedSame
+            return match.extensions.contains { preview.ext.caseInsensitiveCompare($0) == .orderedSame }
         case .nameContains:
             return preview.name.range(of: pat, options: .caseInsensitive) != nil
         case .regex:
@@ -146,6 +160,7 @@ struct OrganizeRule: Codable, Identifiable, Equatable {
         let a: String
         switch action {
         case .folder(let f): a = "file it into the folder \"\(f)\""
+        case .destination(let path, _): a = "file it into the folder \"\(URL(fileURLWithPath: path).lastPathComponent)\""
         case .skip: a = "skip it (do not move it)"
         case .trash: a = "move it to the Trash"
         }
@@ -156,7 +171,7 @@ struct OrganizeRule: Codable, Identifiable, Equatable {
     var summary: String {
         let m: String
         switch match.kind {
-        case .ext: m = "*.\(match.pattern)"
+        case .ext: m = match.extensions.map { "*.\($0)" }.joined(separator: ", ")
         case .nameContains: m = "name contains “\(match.pattern)”"
         case .regex: m = "/\(match.pattern)/"
         case .ai: m = "AI: “\(match.pattern)”"
@@ -164,6 +179,7 @@ struct OrganizeRule: Codable, Identifiable, Equatable {
         let a: String
         switch action {
         case .folder(let f): a = "→ \(f.isEmpty ? "?" : f)"
+        case .destination(let path, _): a = "→ \(path.replacingOccurrences(of: NSHomeDirectory(), with: "~"))"
         case .skip: a = "→ skip"
         case .trash: a = "→ Trash"
         }

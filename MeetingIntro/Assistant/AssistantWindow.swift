@@ -228,12 +228,17 @@ struct AssistantWindow: View {
                     let inGroup = proposals.filter { $0.action == .move && $0.proposedFolder == folder }
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 6) {
+                            if inGroup.contains(where: { $0.destinationBookmark != nil }) {
+                                Image(systemName: "externaldrive").foregroundStyle(.secondary)
+                                Text(folder).font(.callout.weight(.medium)).lineLimit(1).truncationMode(.middle)
+                            } else {
                             Image(systemName: "folder").foregroundStyle(.secondary)
                             TextField("Folder", text: Binding(
                                 get: { groupNameEdits[folder] ?? folder },
                                 set: { groupNameEdits[folder] = $0 }))
                                 .textFieldStyle(.roundedBorder).font(.callout.weight(.medium)).frame(maxWidth: 220)
                                 .onSubmit { commitGroupRename(folder) }
+                            }
                             Text("\(inGroup.count)").font(.caption2).foregroundStyle(.secondary)
                         }
                         ForEach(inGroup) { proposalRow($0) }
@@ -561,6 +566,9 @@ struct AssistantRuleEditSheet: View {
     @State private var pattern = ""
     @State private var actionKind = 0   // 0 = folder, 1 = skip, 2 = trash
     @State private var folder = ""
+    /// A folder chosen with the picker — anywhere, e.g. a NAS share. Wins over `folder`.
+    @State private var chosenPath: String?
+    @State private var chosenBookmark: Data?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -578,7 +586,10 @@ struct AssistantRuleEditSheet: View {
                         Text("The file is… (AI)").tag(RuleMatch.Kind.ai)
                     }
                     TextField(placeholder, text: $pattern).textFieldStyle(.roundedBorder)
-                    if matchKind == .ai {
+                    if matchKind == .ext {
+                        Text("Several at once: separate with commas — mkv, mp4, avi")
+                            .font(.caption2).foregroundStyle(.secondary)
+                    } else if matchKind == .ai {
                         Text("Described in plain language and judged by the AI from the file's content — e.g. “a tax document”, “a screenshot of a receipt”.")
                             .font(.caption2).foregroundStyle(.secondary)
                     }
@@ -590,7 +601,23 @@ struct AssistantRuleEditSheet: View {
                         Text("Trash").tag(2)
                     }.pickerStyle(.segmented)
                     if actionKind == 0 {
-                        TextField("Folder name", text: $folder).textFieldStyle(.roundedBorder)
+                        if let chosenPath, matchKind != .ai {
+                            HStack(spacing: 6) {
+                                Image(systemName: "externaldrive").foregroundStyle(.secondary)
+                                Text(chosenPath.replacingOccurrences(of: NSHomeDirectory(), with: "~"))
+                                    .lineLimit(1).truncationMode(.middle)
+                                Spacer()
+                                Button("Change…") { chooseFolder() }
+                                Button { self.chosenPath = nil; chosenBookmark = nil } label: { Image(systemName: "xmark.circle.fill") }
+                                    .buttonStyle(.borderless).foregroundStyle(.secondary).help("Use a folder name instead")
+                            }
+                        } else {
+                            HStack {
+                                TextField("Subfolder name", text: $folder).textFieldStyle(.roundedBorder)
+                                // AI rules route by folder name only — the model can't address a bookmark.
+                                if matchKind != .ai { Button("Choose Folder…") { chooseFolder() } }
+                            }
+                        }
                     } else if actionKind == 2 {
                         Text("Matching files move to the macOS Trash (undoable).").font(.caption).foregroundStyle(.orange)
                     }
@@ -603,17 +630,32 @@ struct AssistantRuleEditSheet: View {
                 Button("Cancel") { onCancel() }
                 Button("Save") { save() }.keyboardShortcut(.defaultAction)
                     .disabled(pattern.trimmingCharacters(in: .whitespaces).isEmpty
-                              || (actionKind == 0 && folder.trimmingCharacters(in: .whitespaces).isEmpty))
+                              || (actionKind == 0 && !usesChosenFolder && folder.trimmingCharacters(in: .whitespaces).isEmpty))
             }
             .padding(16)
         }
-        .frame(width: 460, height: 480)
+        .frame(width: 520, height: 540)
         .onAppear(perform: load)
+    }
+
+    private var usesChosenFolder: Bool { chosenBookmark != nil && matchKind != .ai }
+
+    private func chooseFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Choose"
+        guard panel.runModal() == .OK, let url = panel.url,
+              let bm = try? url.bookmarkData(options: [.withSecurityScope], includingResourceValuesForKeys: nil, relativeTo: nil) else { return }
+        chosenPath = url.path
+        chosenBookmark = bm
     }
 
     private var placeholder: String {
         switch matchKind {
-        case .ext: return "e.g. pdf"
+        case .ext: return "e.g. mkv, mp4"
         case .nameContains: return "e.g. invoice"
         case .regex: return #"e.g. ^IMG_\d+"#
         case .ai: return "e.g. a resume or CV"
@@ -627,6 +669,7 @@ struct AssistantRuleEditSheet: View {
         pattern = rule.match.pattern
         switch rule.action {
         case .folder(let f): actionKind = 0; folder = f
+        case .destination(let path, let bm): actionKind = 0; chosenPath = path; chosenBookmark = bm
         case .skip: actionKind = 1
         case .trash: actionKind = 2
         }
@@ -640,7 +683,12 @@ struct AssistantRuleEditSheet: View {
         switch actionKind {
         case 1: r.action = .skip
         case 2: r.action = .trash
-        default: r.action = .folder(folder.trimmingCharacters(in: .whitespaces))
+        default:
+            if usesChosenFolder, let chosenPath, let chosenBookmark {
+                r.action = .destination(path: chosenPath, bookmark: chosenBookmark)
+            } else {
+                r.action = .folder(folder.trimmingCharacters(in: .whitespaces))
+            }
         }
         onSave(r)
     }
