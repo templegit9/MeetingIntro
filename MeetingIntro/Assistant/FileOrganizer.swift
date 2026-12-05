@@ -85,6 +85,12 @@ final class FileOrganizer: ObservableObject {
             }
         }
 
+        // Folder rules: in Organize mode a top level folder holding a matching file moves as
+        // one unit. Re-organize already reaches nested files, so it skips this.
+        if mode == .organize {
+            all += folderProposals(in: dir, rules: rules.filter(\.matchesFolders), ignoreNewerThan: ignoreNewerThan)
+        }
+
         if !unmatched.isEmpty {
             guard let config, config.llmReady else {
                 lastError = all.isEmpty ? "Set a model + API key in Settings → AI Models (or add rules)." : nil
@@ -116,6 +122,52 @@ final class FileOrganizer: ObservableObject {
         if all.isEmpty, lastError == nil { lastError = "The model returned no usable proposals." }
         diagnosticLog?.info(.assistant, "Planned \"\(job.name)\" (\(mode == .reorganize ? "reorganize" : "organize")): \(files.count) files → \(all.count) proposals, \(rules.count) rule(s)")
         return all
+    }
+
+    /// Top level folders that contain a file matching a folder rule, proposed as whole
+    /// folder moves. A folder still being written (a partial download inside, or a file
+    /// newer than `ignoreNewerThan`) is left for a later run, and a folder that is itself
+    /// the rule's target is never moved into itself.
+    private func folderProposals(in dir: URL, rules: [OrganizeRule], ignoreNewerThan: TimeInterval) -> [FileProposal] {
+        guard !rules.isEmpty else { return [] }
+        let entries = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.isDirectoryKey, .isPackageKey], options: [.skipsHiddenFiles])) ?? []
+        var out: [FileProposal] = []
+        for folder in entries {
+            let v = try? folder.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey])
+            guard v?.isDirectory == true, v?.isPackage != true else { continue }
+            guard let en = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey],
+                                                          options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { continue }
+            var inside: [URL] = []
+            var busy = false
+            for case let u as URL in en where (try? u.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) != true {
+                if skips(u, ignoreNewerThan: ignoreNewerThan) { busy = true; break }
+                inside.append(u)
+            }
+            if busy { continue }
+            for rule in rules {
+                guard let hit = inside.first(where: { u in
+                    rule.matches(FilePreview(url: u, name: u.lastPathComponent, ext: u.pathExtension, sizeBytes: 0, modified: nil, contentPreview: nil))
+                }) else { continue }
+                let reason = "Rule: \(rule.name.isEmpty ? rule.summary : rule.name) · contains \(hit.lastPathComponent)"
+                switch rule.action {
+                case .folder(let f):
+                    let target = f.trimmingCharacters(in: .whitespaces)
+                    if target.isEmpty || sanitizeComponent(target).caseInsensitiveCompare(folder.lastPathComponent) == .orderedSame { break }
+                    out.append(FileProposal(originalURL: folder, proposedFolder: target, proposedName: folder.lastPathComponent,
+                                            observedReason: reason, renameReason: "", ruleName: rule.name, isFolder: true))
+                case .destination(let path, let bookmark):
+                    let target = URL(fileURLWithPath: path).standardizedFileURL.path
+                    if target == folder.standardizedFileURL.path || target.hasPrefix(folder.standardizedFileURL.path + "/") { break }
+                    out.append(FileProposal(originalURL: folder, proposedFolder: path.replacingOccurrences(of: NSHomeDirectory(), with: "~"),
+                                            proposedName: folder.lastPathComponent, observedReason: reason, renameReason: "",
+                                            ruleName: rule.name, destinationBookmark: bookmark, isFolder: true))
+                case .skip, .trash:
+                    break
+                }
+                break   // first matching rule wins, as for files
+            }
+        }
+        return out
     }
 
     /// Incomplete/temp files never to touch (partial downloads, office lock files).
@@ -337,8 +389,11 @@ final class FileOrganizer: ObservableObject {
                 try? FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
                 createdFolders.append(targetDir.path)
             }
-            let fileName = job.renameEnabled ? sanitizeFileName(p.proposedName, like: p.originalURL) : p.originalURL.lastPathComponent
-            let dest = uniqueURL(in: targetDir, fileName: fileName)
+            // A folder keeps its name unless edited; dots in "Film.2007.x265" are not an extension.
+            let fileName = p.isFolder
+                ? (p.willRename && !sanitizeComponent(p.proposedName).isEmpty ? sanitizeComponent(p.proposedName) : p.originalURL.lastPathComponent)
+                : (job.renameEnabled ? sanitizeFileName(p.proposedName, like: p.originalURL) : p.originalURL.lastPathComponent)
+            let dest = uniqueURL(in: targetDir, fileName: fileName, isFolder: p.isFolder)
             if dest.path == p.originalURL.path { continue }  // no-op
             do {
                 try FileManager.default.moveItem(at: p.originalURL, to: dest)
@@ -437,9 +492,9 @@ final class FileOrganizer: ObservableObject {
         return name.lowercased().hasSuffix("." + ext.lowercased()) ? name : name + "." + ext
     }
 
-    private func uniqueURL(in dir: URL, fileName: String) -> URL {
-        let base = (fileName as NSString).deletingPathExtension
-        let ext = (fileName as NSString).pathExtension
+    private func uniqueURL(in dir: URL, fileName: String, isFolder: Bool = false) -> URL {
+        let base = isFolder ? fileName : (fileName as NSString).deletingPathExtension
+        let ext = isFolder ? "" : (fileName as NSString).pathExtension
         func compose(_ n: Int) -> URL {
             let stem = n == 1 ? base : "\(base)-\(n)"
             return dir.appendingPathComponent(ext.isEmpty ? stem : "\(stem).\(ext)")
@@ -475,6 +530,44 @@ final class FileOrganizer: ObservableObject {
             try? contents.data(using: .utf8)?.write(to: u)
         }
         defer { try? fm.removeItem(at: root) }
+
+        // 0) Folder rules: a folder holding a match moves whole into a chosen destination.
+        do {
+            let src = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("MISelfTestF-\(UUID().uuidString)")
+            let nas = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("MISelfTestNAS-\(UUID().uuidString)")
+            defer { try? fm.removeItem(at: src); try? fm.removeItem(at: nas) }
+            func put(_ base: URL, _ rel: String) {
+                let u = base.appendingPathComponent(rel)
+                try? fm.createDirectory(at: u.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try? Data("x".utf8).write(to: u)
+            }
+            put(src, "Film.2007.x265-DEPTH/film.mkv"); put(src, "Film.2007.x265-DEPTH/Subs/en.srt")
+            put(src, "Downloading Film/part.mkv"); put(src, "Downloading Film/rest.part")
+            put(src, "test_pack/data.csv"); put(src, "Movies/old.mkv"); put(src, "loose.mp4")
+            try? fm.createDirectory(at: nas, withIntermediateDirectories: true)
+            var rule = OrganizeRule(); rule.includeFolders = true
+            rule.match = RuleMatch(kind: .ext, pattern: "mkv, .mp4")
+            check(rule.match.extensions == ["mkv", "mp4"], "extension list parses commas and dots")
+            let bm = (try? nas.bookmarkData(options: [.withSecurityScope], includingResourceValuesForKeys: nil, relativeTo: nil)) ?? Data()
+            rule.action = .destination(path: nas.path, bookmark: bm)
+            let fp = folderProposals(in: src, rules: [rule], ignoreNewerThan: 0).map(\.originalURL.lastPathComponent).sorted()
+            check(fp == ["Film.2007.x265-DEPTH", "Movies"], "folder rule picks folders with a match, skips partial downloads and unrelated folders")
+            var sub = rule; sub.action = .folder("Movies")
+            let fs = folderProposals(in: src, rules: [sub], ignoreNewerThan: 0).map(\.originalURL.lastPathComponent)
+            check(!fs.contains("Movies"), "a folder is never moved into itself")
+            var noFolders = rule; noFolders.includeFolders = nil
+            check(!noFolders.matchesFolders && folderProposals(in: src, rules: [noFolders].filter(\.matchesFolders), ignoreNewerThan: 0).isEmpty, "folders untouched unless the rule opts in")
+            var fjob = OrganizeJob(); fjob.name = "FolderTest"
+            fjob.sourceBookmark = try? src.bookmarkData(options: [.withSecurityScope], includingResourceValuesForKeys: nil, relativeTo: nil)
+            let film = src.appendingPathComponent("Film.2007.x265-DEPTH")
+            let p = FileProposal(originalURL: film, proposedFolder: nas.path, proposedName: film.lastPathComponent, observedReason: "",
+                                 renameReason: "", destinationBookmark: bm, isFolder: true)
+            if let b = apply([p], job: fjob) {
+                check(fm.fileExists(atPath: nas.appendingPathComponent("Film.2007.x265-DEPTH/Subs/en.srt").path), "folder moved whole, name and contents intact")
+                undo(b)
+                check(fm.fileExists(atPath: film.appendingPathComponent("film.mkv").path), "undo brings the folder back")
+            } else { check(false, "apply moved the folder") }
+        }
 
         // Build a known tree.
         try? fm.createDirectory(at: root, withIntermediateDirectories: true)

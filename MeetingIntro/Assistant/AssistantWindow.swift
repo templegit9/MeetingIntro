@@ -282,6 +282,7 @@ struct AssistantWindow: View {
             Toggle("", isOn: bindingInclude(p.id)).labelsHidden().toggleStyle(.checkbox)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
+                    if p.isFolder { Image(systemName: "folder.fill").font(.caption).foregroundStyle(.secondary) }
                     Text(p.originalURL.lastPathComponent).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                     if p.action == .move {
                         Image(systemName: "arrow.right").font(.caption2).foregroundStyle(.tertiary)
@@ -572,6 +573,7 @@ struct AssistantRuleEditSheet: View {
     /// A folder chosen with the picker — anywhere, e.g. a NAS share. Wins over `folder`.
     @State private var chosenPath: String?
     @State private var chosenBookmark: Data?
+    @State private var includeFolders = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -624,7 +626,15 @@ struct AssistantRuleEditSheet: View {
                                 if matchKind != .ai { Button("Choose Folder…") { chooseFolder() } }
                             }
                         }
-                    } else if actionKind == 2 {
+                    }
+                    if actionKind == 0, matchKind != .ai {
+                        Toggle("Also check inside folders", isOn: $includeFolders)
+                        if includeFolders {
+                            Text("A folder holding a match moves whole, with everything in it.")
+                                .font(.caption2).foregroundStyle(.secondary)
+                        }
+                    }
+                    if actionKind == 2 {
                         Text("Matching files move to the macOS Trash (undoable).").font(.caption).foregroundStyle(.orange)
                     }
                 }
@@ -671,6 +681,7 @@ struct AssistantRuleEditSheet: View {
     private func load() {
         name = rule.name
         enabled = rule.enabled
+        includeFolders = rule.includeFolders == true
         matchKind = rule.match.kind
         pattern = rule.match.pattern
         switch rule.action {
@@ -685,6 +696,7 @@ struct AssistantRuleEditSheet: View {
         var r = rule
         r.name = name.trimmingCharacters(in: .whitespaces)
         r.enabled = enabled
+        r.includeFolders = includeFolders && actionKind == 0 && matchKind != .ai ? true : nil
         r.match = RuleMatch(kind: matchKind, pattern: pattern.trimmingCharacters(in: .whitespaces))
         switch actionKind {
         case 1: r.action = .skip

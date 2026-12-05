@@ -68,6 +68,8 @@ struct FileProposal: Identifiable {
     /// A folder the user chose (anywhere — e.g. a NAS share) instead of a subfolder of
     /// the organized folder. `proposedFolder` then holds its display path.
     var destinationBookmark: Data? = nil
+    /// A whole top level folder moved as one unit (a folder rule matched a file inside it).
+    var isFolder: Bool = false
 
     var willRename: Bool { proposedName != originalURL.lastPathComponent }
 }
@@ -132,6 +134,18 @@ struct OrganizeRule: Codable, Identifiable, Equatable {
     var enabled: Bool = true
     var match: RuleMatch = RuleMatch()
     var action: RuleAction = .folder("")
+    /// Also look inside top level folders and move the whole folder when any file in it
+    /// matches (a film with its subtitles). Optional so older persisted rules decode.
+    var includeFolders: Bool? = nil
+
+    /// Folder matching applies to deterministic rules that file somewhere, never Trash.
+    var matchesFolders: Bool {
+        guard includeFolders == true, !isAI else { return false }
+        switch action {
+        case .folder, .destination: return true
+        case .skip, .trash: return false
+        }
+    }
 
     /// True if this rule *deterministically* matches the file. `.ai` rules always return
     /// false here — they're evaluated by the model (injected as prompt directives).
@@ -183,7 +197,7 @@ struct OrganizeRule: Codable, Identifiable, Equatable {
         case .skip: a = "→ skip"
         case .trash: a = "→ Trash"
         }
-        return "\(m) \(a)"
+        return "\(m)\(matchesFolders ? " (and folders)" : "") \(a)"
     }
 }
 
