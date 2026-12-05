@@ -229,8 +229,11 @@ struct AssistantWindow: View {
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 6) {
                             if inGroup.contains(where: { $0.destinationBookmark != nil }) {
-                                Image(systemName: "externaldrive").foregroundStyle(.secondary)
-                                Text(folder).font(.callout.weight(.medium)).lineLimit(1).truncationMode(.middle)
+                                let label = FolderLabel(path: (folder as NSString).expandingTildeInPath)
+                                Image(systemName: label.symbol).foregroundStyle(.secondary)
+                                Text(label.name).font(.callout.weight(.medium)).lineLimit(1)
+                                Text(label.location).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                                    .help(folder)
                             } else {
                             Image(systemName: "folder").foregroundStyle(.secondary)
                             TextField("Folder", text: Binding(
@@ -603,9 +606,12 @@ struct AssistantRuleEditSheet: View {
                     if actionKind == 0 {
                         if let chosenPath, matchKind != .ai {
                             HStack(spacing: 6) {
-                                Image(systemName: "externaldrive").foregroundStyle(.secondary)
-                                Text(chosenPath.replacingOccurrences(of: NSHomeDirectory(), with: "~"))
+                                let label = FolderLabel(path: chosenPath)
+                                Image(systemName: label.symbol).foregroundStyle(.secondary)
+                                Text(label.name).lineLimit(1)
+                                Text(label.location).font(.caption).foregroundStyle(.secondary)
                                     .lineLimit(1).truncationMode(.middle)
+                                    .help(chosenPath)
                                 Spacer()
                                 Button("Change…") { chooseFolder() }
                                 Button { self.chosenPath = nil; chosenBookmark = nil } label: { Image(systemName: "xmark.circle.fill") }

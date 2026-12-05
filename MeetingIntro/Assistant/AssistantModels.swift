@@ -179,10 +179,44 @@ struct OrganizeRule: Codable, Identifiable, Equatable {
         let a: String
         switch action {
         case .folder(let f): a = "→ \(f.isEmpty ? "?" : f)"
-        case .destination(let path, _): a = "→ \(path.replacingOccurrences(of: NSHomeDirectory(), with: "~"))"
+        case .destination(let path, _): a = "→ \(FolderLabel(path: path).text)"
         case .skip: a = "→ skip"
         case .trash: a = "→ Trash"
         }
         return "\(m) \(a)"
+    }
+}
+
+/// How a chosen destination folder reads in the UI: the folder's name, then where it
+/// lives — "media on 100.82.138.64" for a network share, the volume for another drive,
+/// the parent path on this Mac. Raw `/Volumes/...` paths hide which ones are a NAS.
+struct FolderLabel {
+    let symbol: String
+    let name: String
+    let location: String
+
+    var text: String { location.isEmpty ? name : "\(name) · \(location)" }
+
+    init(path: String) {
+        let url = URL(fileURLWithPath: path)
+        name = url.lastPathComponent
+        let keys: Set<URLResourceKey> = [.volumeIsLocalKey, .volumeLocalizedNameKey, .volumeURLForRemountingKey, .volumeURLKey]
+        guard FileManager.default.fileExists(atPath: path), let v = try? url.resourceValues(forKeys: keys) else {
+            symbol = "folder.badge.questionmark"
+            location = "not connected · \(url.deletingLastPathComponent().path)"
+            return
+        }
+        let volume = v.volumeLocalizedName ?? v.volume?.lastPathComponent ?? ""
+        if v.volumeIsLocal == false {
+            symbol = "network"
+            let host = v.volumeURLForRemounting?.host ?? ""
+            location = host.isEmpty ? volume : "\(volume) on \(host)"
+        } else if let vol = v.volume, vol.path != "/" {
+            symbol = "externaldrive"
+            location = volume
+        } else {
+            symbol = "folder"
+            location = url.deletingLastPathComponent().path.replacingOccurrences(of: NSHomeDirectory(), with: "~")
+        }
     }
 }
