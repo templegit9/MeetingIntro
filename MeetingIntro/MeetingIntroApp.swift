@@ -54,9 +54,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         #if DEBUG
         // Headless File Organizer self-test: `MEETINGINTRO_SELFTEST=1 <app-binary>`.
         if ProcessInfo.processInfo.environment["MEETINGINTRO_SELFTEST"] == "1" {
-            let result = MainActor.assumeIsolated { FileOrganizer().runSelfTest() }
-            print(result.log)
-            exit(result.pass ? 0 : 1)
+            Task { @MainActor in
+                let result = await FileOrganizer().runSelfTest()
+                print(result.log)
+                exit(result.pass ? 0 : 1)
+            }
+            return
         }
         #endif
         // CRITICAL: without a delegate, macOS silently drops notifications posted

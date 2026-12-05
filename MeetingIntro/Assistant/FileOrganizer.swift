@@ -10,6 +10,33 @@ import CryptoKit
 final class FileOrganizer: ObservableObject {
     @Published var isPlanning = false
     @Published var lastError: String?
+    /// A run is moving files. Moves happen off the main thread (a NAS copy can take minutes),
+    /// and only one run moves at a time so two runs can't fight over the same files.
+    @Published private(set) var isApplying = false
+    @Published private(set) var applyProgress: ApplyProgress?
+
+    struct ApplyProgress: Equatable {
+        var done: Int
+        var total: Int
+        var current: String
+    }
+
+    /// Run filesystem work off the main actor and come back with its result.
+    private static func offMain<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
+        try await Task.detached(priority: .userInitiated) { try work() }.value
+    }
+
+    private func beginRun(total: Int) -> Bool {
+        guard !isApplying else { lastError = "Another run is still moving files. Try again when it finishes."; return false }
+        isApplying = true
+        applyProgress = ApplyProgress(done: 0, total: total, current: "")
+        return true
+    }
+
+    private func endRun() {
+        isApplying = false
+        applyProgress = nil
+    }
 
     private weak var config: AssistantConfig?
     var diagnosticLog: DiagnosticLog?
@@ -344,7 +371,9 @@ final class FileOrganizer: ObservableObject {
 
     // MARK: - Apply / Undo
 
-    func apply(_ proposals: [FileProposal], job: OrganizeJob, mode: OrganizeMode = .organize) -> UndoBatch? {
+    func apply(_ proposals: [FileProposal], job: OrganizeJob, mode: OrganizeMode = .organize) async -> UndoBatch? {
+        guard beginRun(total: proposals.filter(\.include).count) else { return nil }
+        defer { endRun() }
         guard let dir = resolveSource(job) else { lastError = "Can't access that folder — re-pick it."; return nil }
         defer { dir.stopAccessingSecurityScopedResource() }
 
@@ -363,11 +392,17 @@ final class FileOrganizer: ObservableObject {
         defer { destinations.values.forEach { $0.stopAccessingSecurityScopedResource() } }
         var usedBookmarks: [Data] = []
         for p in proposals where p.include {
+            applyProgress?.current = p.originalURL.lastPathComponent
+            defer { applyProgress?.done += 1 }
             if p.action == .trash {
-                var resultURL: NSURL?
                 do {
-                    try FileManager.default.trashItem(at: p.originalURL, resultingItemURL: &resultURL)
-                    trashed.append(FileMove(from: p.originalURL.path, to: (resultURL as URL?)?.path ?? ""))
+                    let source = p.originalURL
+                    let inTrash: String = try await Self.offMain {
+                        var resultURL: NSURL?
+                        try FileManager.default.trashItem(at: source, resultingItemURL: &resultURL)
+                        return (resultURL as URL?)?.path ?? ""
+                    }
+                    trashed.append(FileMove(from: p.originalURL.path, to: inTrash))
                     diagnosticLog?.info(.assistant, "Trashed \(p.originalURL.lastPathComponent)")
                 } catch {
                     diagnosticLog?.warn(.assistant, "Trash failed for \(p.originalURL.lastPathComponent): \(error.localizedDescription)")
@@ -396,7 +431,8 @@ final class FileOrganizer: ObservableObject {
             let dest = uniqueURL(in: targetDir, fileName: fileName, isFolder: p.isFolder)
             if dest.path == p.originalURL.path { continue }  // no-op
             do {
-                try FileManager.default.moveItem(at: p.originalURL, to: dest)
+                let source = p.originalURL
+                try await Self.offMain { try FileManager.default.moveItem(at: source, to: dest) }
                 moves.append(FileMove(from: p.originalURL.path, to: dest.path))
                 diagnosticLog?.info(.assistant, "Moved \(p.originalURL.lastPathComponent) → \(p.destinationBookmark == nil ? folderName : targetDir.path)/\(dest.lastPathComponent)")
             } catch {
@@ -418,7 +454,9 @@ final class FileOrganizer: ObservableObject {
         return batch
     }
 
-    func undo(_ batch: UndoBatch) {
+    func undo(_ batch: UndoBatch) async {
+        guard beginRun(total: batch.totalActions) else { return }
+        defer { endRun() }
         if batch.marginManaged == true {
             let paths = batch.moves.flatMap { [$0.from, $0.to] } + (batch.trashed ?? []).map(\.from) + batch.createdFolders
             guard paths.allSatisfy({ marginRoots?.isGranted(URL(fileURLWithPath: $0)) == true }) else { lastError = "Restore the Margin folder grant before undoing this job."; return }
@@ -430,11 +468,15 @@ final class FileOrganizer: ObservableObject {
             try? FileManager.default.createDirectory(at: URL(fileURLWithPath: f), withIntermediateDirectories: true)
         }
         for m in batch.moves.reversed() {
-            try? FileManager.default.moveItem(at: URL(fileURLWithPath: m.to), to: URL(fileURLWithPath: m.from))
+            applyProgress?.current = URL(fileURLWithPath: m.to).lastPathComponent
+            _ = try? await Self.offMain { try FileManager.default.moveItem(at: URL(fileURLWithPath: m.to), to: URL(fileURLWithPath: m.from)) }
+            applyProgress?.done += 1
         }
         for m in batch.trashed ?? [] where !m.to.isEmpty {
+            applyProgress?.current = URL(fileURLWithPath: m.from).lastPathComponent
             try? FileManager.default.createDirectory(at: URL(fileURLWithPath: m.from).deletingLastPathComponent(), withIntermediateDirectories: true)
-            try? FileManager.default.moveItem(at: URL(fileURLWithPath: m.to), to: URL(fileURLWithPath: m.from))
+            _ = try? await Self.offMain { try FileManager.default.moveItem(at: URL(fileURLWithPath: m.to), to: URL(fileURLWithPath: m.from)) }
+            applyProgress?.done += 1
         }
         for f in batch.createdFolders {
             if let contents = try? FileManager.default.contentsOfDirectory(atPath: f),
@@ -515,7 +557,7 @@ final class FileOrganizer: ObservableObject {
     // Exercises the risky filesystem logic (gather, temp-ignore, packages, recursion,
     // findDuplicates, apply move+trash+collision, reorganize prune, undo) against a temp
     // tree, WITHOUT any LLM and with `config == nil` so it never touches real user data.
-    func runSelfTest() -> (pass: Bool, log: String) {
+    func runSelfTest() async -> (pass: Bool, log: String) {
         var failures = 0, checks = 0
         var log = ""
         func check(_ cond: Bool, _ label: String) {
@@ -562,9 +604,9 @@ final class FileOrganizer: ObservableObject {
             let film = src.appendingPathComponent("Film.2007.x265-DEPTH")
             let p = FileProposal(originalURL: film, proposedFolder: nas.path, proposedName: film.lastPathComponent, observedReason: "",
                                  renameReason: "", destinationBookmark: bm, isFolder: true)
-            if let b = apply([p], job: fjob) {
+            if let b = await apply([p], job: fjob) {
                 check(fm.fileExists(atPath: nas.appendingPathComponent("Film.2007.x265-DEPTH/Subs/en.srt").path), "folder moved whole, name and contents intact")
-                undo(b)
+                await undo(b)
                 check(fm.fileExists(atPath: film.appendingPathComponent("film.mkv").path), "undo brings the folder back")
             } else { check(false, "apply moved the folder") }
         }
@@ -607,25 +649,25 @@ final class FileOrganizer: ObservableObject {
         let dmgURL = root.appendingPathComponent("installer.dmg")
         let moveP = FileProposal(originalURL: aURL, proposedFolder: "Docs", proposedName: "a.txt", observedReason: "", renameReason: "")
         let trashP = FileProposal(originalURL: dmgURL, proposedFolder: "", proposedName: "installer.dmg", observedReason: "", renameReason: "", action: .trash)
-        guard let batch = apply([moveP, trashP], job: job, mode: .organize) else {
+        guard let batch = await apply([moveP, trashP], job: job, mode: .organize) else {
             return (false, log + "  ✗ apply returned nil\n")
         }
         check(fm.fileExists(atPath: root.appendingPathComponent("Docs/a.txt").path), "apply moved a.txt into Docs")
         check(!fm.fileExists(atPath: aURL.path), "original a.txt gone after move")
         check(!fm.fileExists(atPath: dmgURL.path), "installer.dmg trashed")
         check(batch.moves.count == 1 && (batch.trashed?.count ?? 0) == 1, "batch recorded 1 move + 1 trash")
-        undo(batch)
+        await undo(batch)
         check(fm.fileExists(atPath: aURL.path), "undo restored a.txt to original path")
         check(fm.fileExists(atPath: dmgURL.path), "undo restored trashed installer.dmg")
 
         // 6) reorganize apply prunes emptied folders, undo recreates them
         let cURL = root.appendingPathComponent("nested/deep/c.txt")
         let reP = FileProposal(originalURL: cURL, proposedFolder: "All", proposedName: "c.txt", observedReason: "", renameReason: "")
-        guard let reBatch = apply([reP], job: job, mode: .reorganize) else { return (false, log + "  ✗ reorganize apply nil\n") }
+        guard let reBatch = await apply([reP], job: job, mode: .reorganize) else { return (false, log + "  ✗ reorganize apply nil\n") }
         check(fm.fileExists(atPath: root.appendingPathComponent("All/c.txt").path), "reorganize moved c.txt to All")
         check(!fm.fileExists(atPath: root.appendingPathComponent("nested/deep").path), "reorganize pruned emptied nested/deep")
         check((reBatch.removedFolders?.isEmpty == false), "reorganize recorded removed folders")
-        undo(reBatch)
+        await undo(reBatch)
         check(fm.fileExists(atPath: cURL.path), "undo restored c.txt to original nested path")
 
         let ok = failures == 0

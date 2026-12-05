@@ -128,7 +128,14 @@ final class FileOrganizerCoordinator: ObservableObject {
             let hasTrash = proposals.contains { $0.action == .trash }
             let overCap = proposals.count > cap
             if job.autoApply && job.marginManaged != true && !hasTrash && !overCap {
-                let n = organizer.apply(proposals, job: job)?.moves.count ?? 0
+                guard !organizer.isApplying else {
+                    // A run is still moving files; review instead of racing it.
+                    pendingReview = PendingReview(jobID: job.id, jobName: job.name, proposals: proposals)
+                    notificationManager?.sendAssistantReviewNotification(folder: displayName(job), count: proposals.count)
+                    diagnosticLog?.info(.assistant, "Auto-run \"\(job.name)\" (\(reason)): another run is moving files, routed to review")
+                    return
+                }
+                let n = await organizer.apply(proposals, job: job)?.moves.count ?? 0
                 if n > 0 { notificationManager?.sendAssistantOrganizedNotification(folder: displayName(job), count: n) }
                 diagnosticLog?.info(.assistant, "Auto-organized \"\(job.name)\" (\(reason)): \(n) files")
             } else {

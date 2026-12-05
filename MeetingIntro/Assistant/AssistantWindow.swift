@@ -251,9 +251,16 @@ struct AssistantWindow: View {
 
                 HStack {
                     Button("Cancel") { proposals = []; activeJob = nil; groupNameEdits = [:] }
+                        .disabled(organizer.isApplying)
                     Spacer()
+                    if let progress = organizer.applyProgress {
+                        ProgressView(value: Double(progress.done), total: Double(max(progress.total, 1)))
+                            .frame(width: 80)
+                        Text("Moving \(min(progress.done + 1, progress.total)) of \(progress.total) · \(progress.current)")
+                            .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                    }
                     Button(applyLabel) { apply() }
-                        .keyboardShortcut(.defaultAction).disabled(includedCount == 0)
+                        .keyboardShortcut(.defaultAction).disabled(includedCount == 0 || organizer.isApplying)
                 }
             }
             .padding(6)
@@ -322,6 +329,13 @@ struct AssistantWindow: View {
     private var undoSection: some View {
         GroupBox("Recent runs") {
             VStack(alignment: .leading, spacing: 6) {
+                if proposals.isEmpty, let progress = organizer.applyProgress {
+                    HStack(spacing: 8) {
+                        ProgressView(value: Double(progress.done), total: Double(max(progress.total, 1))).frame(width: 80)
+                        Text("Moving back \(min(progress.done + 1, progress.total)) of \(progress.total) · \(progress.current)")
+                            .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                    }
+                }
                 ForEach(config.undoBatches.reversed()) { batch in
                     HStack {
                         VStack(alignment: .leading, spacing: 1) {
@@ -329,7 +343,7 @@ struct AssistantWindow: View {
                             Text(batch.timestamp.formatted(date: .abbreviated, time: .shortened)).font(.caption2).foregroundStyle(.secondary)
                         }
                         Spacer()
-                        Button("Undo") { organizer.undo(batch) }
+                        Button("Undo") { Task { await organizer.undo(batch) } }.disabled(organizer.isApplying)
                     }
                 }
             }
@@ -408,10 +422,13 @@ struct AssistantWindow: View {
     private func apply() {
         guard let job = activeJob else { return }
         flushGroupEdits()   // apply any typed-but-not-submitted folder renames
-        _ = organizer.apply(proposals, job: job, mode: activeMode)
-        proposals = []
-        activeJob = nil
-        groupNameEdits = [:]
+        let run = proposals, mode = activeMode
+        Task {
+            _ = await organizer.apply(run, job: job, mode: mode)
+            proposals = []
+            activeJob = nil
+            groupNameEdits = [:]
+        }
     }
 
     // MARK: - Proposal editing helpers (grouped preview)
